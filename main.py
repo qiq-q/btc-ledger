@@ -26,10 +26,39 @@ def reward(height):  # subsidy schedule, fees excluded
     halvings = height // 210_000
     return 50 / (2 ** halvings) if halvings < 64 else 0.0
 
-def fetch(api, path):
-    req = urllib.request.Request(api + path, headers={"User-Agent": "btc-ledger/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
+# --- Trading-signal helpers (candle based, no order placement) ---
+# A candle is a dict with open/high/low/close. pct_change measures the
+# move across the candle; signal() turns it into a plain buy/sell/hold
+# hint: buy on a strong green candle, sell on a strong red one, else
+# hold. Thresholds are deliberately conservative to avoid whipsawing
+# on noise; this is a signal aid, not financial advice.
+def pct_change(candle):
+    """Percent move from open to close; 0.0 for a degenerate candle."""
+    o, c = candle.get("open", 0), candle.get("close", 0)
+    return (c - o) / o * 100 if o else 0.0
+
+def signal(candle, buy_pct=2.0, sell_pct=-2.0):
+    pct = pct_change(candle)
+    if pct >= buy_pct:
+        return "buy"
+    if pct <= sell_pct:
+        return "sell"
+    return "hold"
+
+def fetch(api, path, retries=3):
+    """GET JSON with bounded retries/backoff so a transient API hiccup
+    does not abort a long resumable sync."""
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(api + path, headers={"User-Agent": "btc-ledger/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except Exception as e:  # network/HTTP/JSON errors are all retryable here
+            last = e
+            if attempt + 1 < retries:
+                time.sleep(2 ** attempt)
+    raise last
 
 def upsert(db, b):
     db.execute("INSERT OR REPLACE INTO blocks VALUES (?,?,?,?,?,?,?,?)",
@@ -75,6 +104,10 @@ def selftest():
         upsert(db, genesis); upsert(db, {**genesis,"height":210000,"id":"x"*64})
         db.commit()
         assert reward(0) == 50 and reward(210000) == 25 and reward(840000) == 3.125
+        assert signal({"open": 100, "close": 103}) == "buy"   # +3% candle
+        assert signal({"open": 100, "close": 97}) == "sell"   # -3% candle
+        assert signal({"open": 100, "close": 100.5}) == "hold"
+        assert pct_change({"open": 0, "close": 5}) == 0.0
         assert db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 2
         export(p, os.path.join(d,"t.csv")); status(p)
     print("selftest OK")
