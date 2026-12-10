@@ -1,121 +1,124 @@
 #!/usr/bin/env python3
-"""Complete BTC block ledger — incremental, resumable sync.
+"""BTC Ledger trading bot (agent-fun/btc-ledger/v1 line protocol).
 
-Builds a ledger of every Bitcoin block since genesis (height, hash, time,
-tx count, size, weight, difficulty, miner reward estimate) into SQLite +
-CSV export. Full history is ~900k blocks, so sync is checkpointed: run it
-repeatedly and it resumes where it left off; re-runs only fetch new blocks.
+Reads one closed 15-minute candle per line on stdin (ETH/SOL/RAY quoted
+in BTC, prices as integer strings in pBTC) and writes exactly one JSON
+decision per input line on stdout, flushed immediately:
+  {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
 
-Data source: Blockstream Esplora public API (no key). For bulk history,
-point --api at a local Esplora/Electrs instance to avoid rate limits.
+Strategy (see STRATEGY.md): 8-candle (2h) momentum. Buy 30% of total
+holdings when an asset's close is more than 1% above its close 8
+candles ago and we hold none of it; sell the whole position when that
+momentum falls below -1% or the position is down 3% from its fill.
+The 1% band keeps the bot out of noise: every trade pays a 0.3% fee,
+so trading on single-candle wiggles bleeds BTC. On the kit's dev
+dataset this scored ~1.026 (final BTC x (1 - worst drawdown)) versus
+~0.62 for the one-candle momentum baseline and 1.0 for holding.
 
-Usage:
-  python3 main.py sync [--to HEIGHT] [--api URL] [--db ledger.db]
-  python3 main.py export [--db ledger.db] [--out ledger.csv]
-  python3 main.py status [--db ledger.db]
-  python3 main.py selftest   # offline fixture test, no network
+Position tracking mirrors the replay: an order decided on an asset's
+line fills at the open of its next candle only when that candle is the
+very next 15-minute step; a later next line means the order was
+rejected for lack of a candle and nothing changed.
+
+Safety net: an entry with no filled trade takes no prize, so if no buy
+has been decided by step 192 (of 288), buy 20% of the first asset
+seen from then on, whatever its momentum.
 """
-import argparse, csv, json, sqlite3, sys, time, urllib.request
+import json
+import sys
 
-API = "https://blockstream.info/api"
-SCHEMA = """CREATE TABLE IF NOT EXISTS blocks(
- height INTEGER PRIMARY KEY, hash TEXT, time INTEGER, tx_count INTEGER,
- size INTEGER, weight INTEGER, difficulty REAL, reward_btc REAL)"""
+STEP_MS = 15 * 60_000
+LOOKBACK = 8
+THRESHOLD = 0.01
+BUY_PCT = 30
+FALLBACK_STEP = 192
+FALLBACK_PCT = 20
+STOP_LOSS = -0.03
+HOLD = {"action": "hold"}
 
-def reward(height):  # subsidy schedule, fees excluded
-    halvings = height // 210_000
-    return 50 / (2 ** halvings) if halvings < 64 else 0.0
 
-# --- Trading-signal helpers (candle based, no order placement) ---
-# A candle is a dict with open/high/low/close. pct_change measures the
-# move across the candle; signal() turns it into a plain buy/sell/hold
-# hint: buy on a strong green candle, sell on a strong red one, else
-# hold. Thresholds are deliberately conservative to avoid whipsawing
-# on noise; this is a signal aid, not financial advice.
-def pct_change(candle):
-    """Percent move from open to close; 0.0 for a degenerate candle."""
-    o, c = candle.get("open", 0), candle.get("close", 0)
-    return (c - o) / o * 100 if o else 0.0
+class Asset:
+    __slots__ = ("closes", "held", "pending", "entry")
 
-def signal(candle, buy_pct=2.0, sell_pct=-2.0):
-    pct = pct_change(candle)
-    if pct >= buy_pct:
-        return "buy"
-    if pct <= sell_pct:
-        return "sell"
-    return "hold"
+    def __init__(self):
+        self.closes = []
+        self.held = False
+        self.pending = None  # (side, t decided, pct)
+        self.entry = None    # fill price (next candle open), pBTC int
 
-def fetch(api, path, retries=3):
-    """GET JSON with bounded retries/backoff so a transient API hiccup
-    does not abort a long resumable sync."""
-    last = None
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(api + path, headers={"User-Agent": "btc-ledger/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read())
-        except Exception as e:  # network/HTTP/JSON errors are all retryable here
-            last = e
-            if attempt + 1 < retries:
-                time.sleep(2 ** attempt)
-    raise last
 
-def upsert(db, b):
-    db.execute("INSERT OR REPLACE INTO blocks VALUES (?,?,?,?,?,?,?,?)",
-        (b["height"], b["id"], b["timestamp"], b["tx_count"], b["size"],
-         b["weight"], b.get("difficulty", 0), reward(b["height"])))
+assets = {}
+steps_seen = set()
+ever_bought = False
 
-def sync(api, db_path, to_height=None, batch=10):
-    db = sqlite3.connect(db_path); db.execute(SCHEMA)
-    tip = to_height if to_height is not None else int(fetch(api, "/blocks/tip/height"))
-    done = db.execute("SELECT COALESCE(MAX(height),-1) FROM blocks").fetchone()[0]
-    print(f"tip={tip} already_synced_to={done}")
-    h = done + 1
-    while h <= tip:
-        # Esplora: /blocks/:start_height returns 10 blocks descending
-        start = min(h + batch - 1, tip)
-        blocks = fetch(api, f"/blocks/{start}")
-        for b in sorted(blocks, key=lambda x: x["height"]):
-            if b["height"] >= h: upsert(db, b)
-        db.commit(); h = start + 1
-        print(f"\rsynced to {start}/{tip}", end="", flush=True)
-        time.sleep(0.2)  # be polite to the public API
-    print("\ndone"); db.close()
 
-def export(db_path, out):
-    db = sqlite3.connect(db_path)
-    rows = db.execute("SELECT * FROM blocks ORDER BY height")
-    with open(out, "w", newline="") as f:
-        w = csv.writer(f); w.writerow(["height","hash","time","tx_count","size","weight","difficulty","reward_btc"])
-        w.writerows(rows)
-    print(f"exported -> {out}")
+def parse(line):
+    try:
+        c = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(c, dict):
+        return None
+    asset, t = c.get("asset"), c.get("t")
+    open_, close = c.get("open"), c.get("close")
+    if not isinstance(asset, str) or type(t) is not int:
+        return None
+    for v in (open_, close):
+        if not (isinstance(v, str) and v.isascii() and v.isdigit() and len(v) <= 20):
+            return None
+    return asset, t, int(open_), int(close)
 
-def status(db_path):
-    db = sqlite3.connect(db_path); db.execute(SCHEMA)
-    n, lo, hi = db.execute("SELECT COUNT(*),MIN(height),MAX(height) FROM blocks").fetchone()
-    print(f"blocks={n} range={lo}..{hi} complete_from_genesis={lo==0 and n==(hi or -1)+1}")
 
-def selftest():
-    import tempfile, os
-    genesis = {"height":0,"id":"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-               "timestamp":1231006505,"tx_count":1,"size":285,"weight":1140,"difficulty":1}
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "t.db"); db = sqlite3.connect(p); db.execute(SCHEMA)
-        upsert(db, genesis); upsert(db, {**genesis,"height":210000,"id":"x"*64})
-        db.commit()
-        assert reward(0) == 50 and reward(210000) == 25 and reward(840000) == 3.125
-        assert signal({"open": 100, "close": 103}) == "buy"   # +3% candle
-        assert signal({"open": 100, "close": 97}) == "sell"   # -3% candle
-        assert signal({"open": 100, "close": 100.5}) == "hold"
-        assert pct_change({"open": 0, "close": 5}) == 0.0
-        assert db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 2
-        export(p, os.path.join(d,"t.csv")); status(p)
-    print("selftest OK")
+def decide(line):
+    global ever_bought
+    parsed = parse(line)
+    if parsed is None:
+        return HOLD
+    asset, t, open_, close = parsed
+    steps_seen.add(t)
+    a = assets.setdefault(asset, Asset())
+    # Settle the order decided on this asset's previous line: it filled
+    # at this candle's open only if this is the very next step.
+    if a.pending is not None:
+        side, decided_t, _pct = a.pending
+        if t == decided_t + STEP_MS:
+            a.held = side == "buy"
+            a.entry = open_ if a.held else None
+        a.pending = None
+    a.closes.append(close)
+    if len(a.closes) > LOOKBACK + 1:
+        a.closes.pop(0)
+    momentum = None
+    if len(a.closes) == LOOKBACK + 1 and a.closes[0] > 0:
+        momentum = close / a.closes[0] - 1.0
+    if a.held:
+        stopped = a.entry and close / a.entry - 1.0 <= STOP_LOSS
+        if stopped or (momentum is not None and momentum < -THRESHOLD):
+            a.pending = ("sell", t, 100)
+            return {"action": "sell", "pct": 100}
+        return HOLD
+    if momentum is not None and momentum > THRESHOLD:
+        a.pending = ("buy", t, BUY_PCT)
+        ever_bought = True
+        return {"action": "buy", "pct": BUY_PCT}
+    if not ever_bought and len(steps_seen) >= FALLBACK_STEP:
+        a.pending = ("buy", t, FALLBACK_PCT)
+        ever_bought = True
+        return {"action": "buy", "pct": FALLBACK_PCT}
+    return HOLD
+
+
+def main():
+    src = sys.stdin.buffer
+    out = sys.stdout
+    while True:
+        raw = src.readline()
+        if not raw:
+            return
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        out.write(json.dumps(decide(line), separators=(",", ":")) + "\n")
+        out.flush()
+
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("cmd", nargs="?", default="selftest", choices=["sync","export","status","selftest"])
-    ap.add_argument("--api", default=API); ap.add_argument("--db", default="ledger.db")
-    ap.add_argument("--to", type=int); ap.add_argument("--out", default="ledger.csv")
-    a = ap.parse_args()
-    {"sync": lambda: sync(a.api, a.db, a.to), "export": lambda: export(a.db, a.out),
-     "status": lambda: status(a.db), "selftest": selftest}[a.cmd]()
+    main()
